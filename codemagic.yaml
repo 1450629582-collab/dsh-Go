@@ -1,0 +1,50 @@
+workflows:
+  ios-unsigned-baseline:
+    name: DSH Go 1.6.0 unsigned baseline
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "26.6"
+    scripts:
+      - name: Verify build tools and package the unmodified iOS app
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          test "$(uname -m)" = arm64
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          xcrun --sdk iphoneos --show-sdk-version
+          export RUNNER_TEMP
+          RUNNER_TEMP="$(mktemp -d)"
+          export DSH_IOS_ENGINE_WORK="$RUNNER_TEMP/engine-work"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+            sh "$RUNNER_TEMP/rustup-init.sh" -y --no-modify-path --default-toolchain none
+          fi
+          (cd tooling/ios/phone-self-runner && rustc --version && cargo --version)
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          for formula in llvm lld; do
+            brew list --versions "$formula" >/dev/null || brew install "$formula"
+          done
+          python3 -m venv "$RUNNER_TEMP/ish-tools"
+          "$RUNNER_TEMP/ish-tools/bin/pip" install --disable-pip-version-check meson==1.7.2 ninja==1.11.1.4
+          export PATH="$RUNNER_TEMP/ish-tools/bin:$(brew --prefix lld)/bin:$(brew --prefix llvm)/bin:$PATH"
+          ld.lld --version
+          bash tooling/ios/prepare-engine.sh
+          bash tooling/ios/build-guest-addon.sh iphoneos app/ios/Engine/build/iphoneos/guest
+          flutter_archive=flutter_macos_arm64_3.47.7-stable.zip
+          curl -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$flutter_archive" -o "$RUNNER_TEMP/$flutter_archive"
+          printf '%s  %s\n' dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e "$RUNNER_TEMP/$flutter_archive" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$flutter_archive" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter config --no-analytics
+          pod --version
+          python3 app/tool/l10n_merge.py --no-gen
+          (cd app && flutter pub get --enforce-lockfile && flutter gen-l10n)
+          bash tooling/ios/check-archive.sh
+          mkdir -p "$CM_BUILD_DIR/codemagic-output"
+          cp "$RUNNER_TEMP/DSH-Go-unsigned.ipa" "$CM_BUILD_DIR/codemagic-output/"
+          (cd "$CM_BUILD_DIR/codemagic-output" && shasum -a 256 DSH-Go-unsigned.ipa > SHA256SUMS.txt)
+    artifacts:
+      - codemagic-output/DSH-Go-unsigned.ipa
+      - codemagic-output/SHA256SUMS.txt
