@@ -251,7 +251,16 @@ final class IOSPhoneRunner {
         guard !mustCore, !failure.mayHaveActed, core.maySwitchBackend,
           link.xctestEnabled, !link.appRoutes.values.contains("coredevice"),
           !requiresObservation else {
-          return .failure(failure.code + "：本次未完成连接；不自动重复动作。需要镜像时请到连接设置明确准备。")
+          var detail = ""
+          if failure.code == "ERR_PHONE_TUNNEL" {
+            let checks = failure.connectionChecks
+            let verified = [("vpnReachable", "VPN"), ("pairingVerified", "配对验证"),
+              ("lockdownReady", "开发者服务"), ("ddiMounted", "开发者镜像")]
+              .compactMap { check, label in checks[check] == true ? label : nil }
+            detail = verified.isEmpty ? " 本次未记录到通过的连接检查。"
+              : " 本次已通过：" + verified.joined(separator: "、") + "。"
+          }
+          return .failure(failure.code + "：本次未完成连接；不自动重复动作。需要镜像时请到连接设置明确准备。" + detail)
         }
       }
     }

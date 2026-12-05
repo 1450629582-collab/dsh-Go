@@ -6,6 +6,7 @@ struct IOSPhoneCoreFailure: Error {
   let code: String
   var variant: String?
   var mayHaveActed = false
+  var connectionChecks: [String: Bool] = [:]
 }
 
 struct IOSPhoneCoreEvent: Decodable, Sendable {
@@ -204,7 +205,10 @@ final class IOSPhoneCoreDevice: NSObject {
     var observed: Run?
     while !Task.isCancelled, current() {
       if let run = observed {
-        if let failure = run.failure { return .failure(failure) }
+        if var failure = run.failure {
+          if failure.code == "ERR_PHONE_TUNNEL" { failure.connectionChecks = run.checks }
+          return .failure(failure)
+        }
         guard active === run, !run.stopping, !run.terminal, run.pairingGeneration == pairing.generation else {
           return .failure(.init(code: "ERR_PHONE_CANCELLED"))
         }
