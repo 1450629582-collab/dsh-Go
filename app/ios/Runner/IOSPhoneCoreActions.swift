@@ -9,6 +9,7 @@ final class IOSPhoneCoreActions {
     let ownerID: String
     let binding: IOSPhoneScreen.Binding
     var mayHaveActed = false
+    var diagnosticStage: String?
     var clipboardLease: UUID?
     init(ownerID: String, binding: IOSPhoneScreen.Binding) {
       self.ownerID = ownerID; self.binding = binding
@@ -204,10 +205,16 @@ final class IOSPhoneCoreActions {
       } else if let failure = error as? IOSPhoneScreenError { message = failure.code }
       else if let failure = error as? IOSPhoneClipboardError { message = failure.rawValue }
       else { message = (error as? IOSPhoneOperationError)?.message ?? "手机动作未完成。" }
+      let diagnosticSuffix: String
+      if error is IOSPhoneCoreFailure, let stage = execution.diagnosticStage {
+        diagnosticSuffix = "\n[DSH-PHONE-DIAG] stage=\(stage)"
+      } else {
+        diagnosticSuffix = ""
+      }
       return .failure(message + (execution.mayHaveActed
         ? "\n本次已有准备或动作可能产生效果，结果不明；请核对屏幕，不要自动重试或切换后端。"
         : "\n没有派发这个输入；请重新观察并由用户确认，不要自动重试。")
-        + (IOSPhoneClipboard.shared.hasPendingRestore ? "\n请回到 DSH Go 恢复保存的原剪贴板；内容没有发送给模型。" : ""))
+        + (IOSPhoneClipboard.shared.hasPendingRestore ? "\n请回到 DSH Go 恢复保存的原剪贴板；内容没有发送给模型。" : "") + diagnosticSuffix)
     }
   }
 
@@ -395,6 +402,14 @@ final class IOSPhoneCoreActions {
     let permitted = { current() && (!needsBackground ||
       UIApplication.shared.applicationState == .background) }
     guard permitted() else { throw IOSPhoneScreenError.cancelled }
+    // Fixed phase names only: never expose arguments, target names or input.
+    switch values["op"] as? String {
+    case "apps": execution.diagnosticStage = "application-query"
+    case "prepareInput": execution.diagnosticStage = "input-preparation"
+    case "launch": execution.diagnosticStage = "service-launch"
+    case "screenshot": execution.diagnosticStage = "screen-capture"
+    default: execution.diagnosticStage = nil
+    }
     let reply: IOSPhoneCoreReply
     switch await core.request(values, ownerID: execution.ownerID, current: permitted) {
     case .failure(let error): throw error
@@ -406,6 +421,7 @@ final class IOSPhoneCoreActions {
       throw IOSPhoneCoreFailure(code: reply.metadata.code ?? "ERR_PHONE_ACTION_UNCONFIRMED",
         mayHaveActed: execution.mayHaveActed)
     }
+    execution.diagnosticStage = nil
     return reply
   }
 
