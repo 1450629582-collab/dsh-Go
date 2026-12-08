@@ -119,6 +119,12 @@ final class IOSPhoneScreen {
     let requiresTextInput: Bool
   }
 
+  private enum MatchRejection: String, Sendable {
+    case pixelShape, textInputWithoutTarget, textChanged, keyboardChanged, newSensitiveText
+    case pixelBudget, noChangedPixels, componentBudget, intersectsText
+    case unsupportedComponent, outsideFocus, intersectsTarget, caretBudget
+  }
+
   private enum PreviewRequest: Equatable, Sendable { case required, bestEffort }
 
   private struct Preview: Sendable {
@@ -139,7 +145,7 @@ final class IOSPhoneScreen {
     let pixels: Data
     let texts: [Text]
     let maskDots: Bool
-    let matchesReference: Bool?
+    let matchRejection: MatchRejection?
     let preview: Preview?
   }
 
@@ -237,35 +243,71 @@ final class IOSPhoneScreen {
   func revalidate(screen: String, binding: Binding, fresh: IOSPhoneCoreReply,
                   requiresTextInput: Bool, target: CGPoint? = nil,
                   current: () -> Bool) async throws -> FreshFrame {
-    let observation = try require(screen: screen, binding: binding)
-    invalidate()
-    let ticket = operation
-    let received = now()
-    try check(binding: binding, current: current)
-    if let target {
-      guard target.x.isFinite, target.y.isFinite,
-        target.x >= 0, target.x <= 1, target.y >= 0, target.y <= 1 else { throw IOSPhoneScreenError.invalid }
+    var branch = "observation"
+    var observationForLog: Observation?
+    var analysisForLog: Analysis?
+    do {
+      let observation = try require(screen: screen, binding: binding)
+      observationForLog = observation
+      invalidate()
+      let ticket = operation
+      let received = now()
+      branch = "bindingBeforeAnalysis"
+      try check(binding: binding, current: current)
+      if let target {
+        branch = "invalidTarget"
+        guard target.x.isFinite, target.y.isFinite,
+          target.x >= 0, target.x <= 1, target.y >= 0, target.y <= 1 else { throw IOSPhoneScreenError.invalid }
+      }
+      let reference = MatchReference(width: observation.width, height: observation.height,
+        digest: observation.digest, pixels: observation.pixels, texts: observation.texts,
+        target: target, requiresTextInput: requiresTextInput)
+      let value: Analysis
+      do {
+        value = try await analyze(fresh, withText: requiresTextInput, reference: reference)
+      } catch {
+        branch = "analysis." + ((error as? IOSPhoneScreenError)?.code ?? "unknown")
+        throw error
+      }
+      analysisForLog = value
+      branch = "bindingAfterAnalysis"
+      try check(ticket: ticket, binding: binding, current: current)
+      branch = "observationExpired"
+      guard validAge(since: observation.at, maximum: Self.observationLifetime) else { throw IOSPhoneScreenError.stale }
+      branch = "freshExpired"
+      guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
+      branch = "sameNativeFrame"
+      guard UUID(uuidString: value.nativeFrameID) != UUID(uuidString: observation.nativeFrameID) else {
+        throw IOSPhoneScreenError.stale
+      }
+      branch = "orientation"
+      guard value.orientation == observation.orientation else { throw IOSPhoneScreenError.orientation }
+      branch = "dimensions"
+      guard value.width == observation.width, value.height == observation.height else { throw IOSPhoneScreenError.changed }
+      branch = "sensitive"
+      if requiresTextInput, observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
+        throw IOSPhoneScreenError.sensitive
+      }
+      if let reason = value.matchRejection {
+        branch = "content." + reason.rawValue
+        throw IOSPhoneScreenError.changed
+      }
+      branch = "bindingBeforeDispatch"
+      try check(ticket: ticket, binding: binding, current: current)
+      branch = "expiredBeforeDispatch"
+      guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
+      // Rust independently checks and consumes its own <=30-second native frame.
+      return FreshFrame(nativeFrameID: value.nativeFrameID, orientation: value.orientation)
+    } catch {
+      let value = analysisForLog
+      let old = observationForLog
+      await Self.reportRejection(branch, at: Date().timeIntervalSince1970,
+        oldSize: old.map { [$0.width, $0.height] },
+        newSize: value.map { [$0.width, $0.height] },
+        oldPixels: branch.hasPrefix("content.") ? old?.pixels : nil,
+        newPixels: branch.hasPrefix("content.") ? value?.pixels : nil)
+      throw error
     }
-    let reference = MatchReference(width: observation.width, height: observation.height,
-      digest: observation.digest, pixels: observation.pixels, texts: observation.texts,
-      target: target, requiresTextInput: requiresTextInput)
-    let value = try await analyze(fresh, withText: requiresTextInput, reference: reference)
-    try check(ticket: ticket, binding: binding, current: current)
-    guard validAge(since: observation.at, maximum: Self.observationLifetime),
-      validAge(since: received, maximum: 30),
-      UUID(uuidString: value.nativeFrameID) != UUID(uuidString: observation.nativeFrameID) else {
-      throw IOSPhoneScreenError.stale
-    }
-    guard value.orientation == observation.orientation else { throw IOSPhoneScreenError.orientation }
-    guard value.width == observation.width, value.height == observation.height else { throw IOSPhoneScreenError.changed }
-    if requiresTextInput, observation.sensitive || value.maskDots || Self.sensitiveText(value.texts) {
-      throw IOSPhoneScreenError.sensitive
-    }
-    guard value.matchesReference == true else { throw IOSPhoneScreenError.changed }
-    try check(ticket: ticket, binding: binding, current: current)
-    guard validAge(since: received, maximum: 30) else { throw IOSPhoneScreenError.stale }
-    // Rust independently checks and consumes its own <=30-second native frame.
-    return FreshFrame(nativeFrameID: value.nativeFrameID, orientation: value.orientation)
   }
 
   /// Pure local evidence after an approved focus tap. Absence of a hit is NOT
@@ -336,10 +378,9 @@ final class IOSPhoneScreen {
             let dots = needsText ? try Self.maskDots(image) : false
             guard let orientation = reply.metadata.interfaceOrientation,
               let frame = reply.metadata.nativeFrameId else { throw IOSPhoneScreenError.invalid }
-            var matches: Bool?
-            if let reference {
-              matches = image.width == reference.width && image.height == reference.height
-                && (exact || Self.tolerates(reference: reference, pixels: pixels, texts: texts))
+            var matchRejection: MatchRejection?
+            if let reference, image.width == reference.width, image.height == reference.height, !exact {
+              matchRejection = Self.matchRejection(reference: reference, pixels: pixels, texts: texts)
             }
             var annotation: Preview?
             if let preview {
@@ -360,7 +401,7 @@ final class IOSPhoneScreen {
             return Analysis(width: image.width, height: image.height,
               orientation: orientation, nativeFrameID: frame,
               digest: digest, pixels: pixels, texts: texts, maskDots: dots,
-              matchesReference: matches, preview: annotation)
+              matchRejection: matchRejection, preview: annotation)
           }
           continuation.resume(returning: value)
         } catch let error as IOSPhoneScreenError { continuation.resume(throwing: error) }
@@ -410,17 +451,17 @@ final class IOSPhoneScreen {
   /// Narrow visual heuristic: every changed RGBA pixel counts. A uniform tint,
   /// equal-luminance recolouring, or arbitrary one-percent target change is not
   /// exempt. Only a few thin, localized candidates survive the further gates.
-  nonisolated private static func tolerates(reference: MatchReference, pixels: Data, texts: [Text]) -> Bool {
+  nonisolated private static func matchRejection(reference: MatchReference, pixels: Data, texts: [Text]) -> MatchRejection? {
     let width = reference.width, height = reference.height
     let count = width * height
     guard count >= 100_000, count <= PhoneScreenLimits.pixelCount,
-      pixels.count == count * 4, reference.pixels.count == pixels.count else { return false }
-    if reference.requiresTextInput && reference.target == nil { return false }
-    guard stableText(reference.texts, texts, width: width, height: height) else { return false }
+      pixels.count == count * 4, reference.pixels.count == pixels.count else { return .pixelShape }
+    if reference.requiresTextInput && reference.target == nil { return .textInputWithoutTarget }
+    guard stableText(reference.texts, texts, width: width, height: height) else { return .textChanged }
     let oldKeyboard = keyboardHint(reference.texts)
     let newKeyboard = keyboardHint(texts)
-    guard oldKeyboard == newKeyboard else { return false }
-    if sensitiveText(texts) && !sensitiveText(reference.texts) { return false }
+    guard oldKeyboard == newKeyboard else { return .keyboardChanged }
+    if sensitiveText(texts) && !sensitiveText(reference.texts) { return .newSensitiveText }
 
     var changed = [UInt8](repeating: 0, count: count)
     var changedCount = 0
@@ -439,7 +480,8 @@ final class IOSPhoneScreen {
         return true
       }
     }
-    guard withinBudget, changedCount > 0 else { return false }
+    guard withinBudget else { return .pixelBudget }
+    guard changedCount > 0 else { return .noChangedPixels }
     let w = CGFloat(width), h = CGFloat(height)
     let textRegions = (reference.texts + texts).compactMap { item -> CGRect? in
       guard item.confidence.isFinite, item.confidence >= 0.2, let box = topLeft(item.bounds) else { return nil }
@@ -462,7 +504,7 @@ final class IOSPhoneScreen {
     stack.reserveCapacity(min(changedCount, 4096))
     for start in 0..<count where changed[start] != 0 {
       components += 1
-      guard components <= 4 else { return false }
+      guard components <= 4 else { return .componentBudget }
       changed[start] = 0; stack.append(start)
       var minX = width, minY = height, maxX = 0, maxY = 0, area = 0
       func append(_ index: Int) {
@@ -480,7 +522,7 @@ final class IOSPhoneScreen {
       let spanX = maxX - minX + 1, spanY = maxY - minY + 1
       let box = CGRect(x: minX, y: minY, width: spanX, height: spanY)
       // A changed glyph/number/label is never waived as a caret or scrollbar.
-      guard !textRegions.contains(where: { $0.intersects(box) }) else { return false }
+      guard !textRegions.contains(where: { $0.intersects(box) }) else { return .intersectsText }
       let dense = Double(area) / Double(spanX * spanY) >= 0.6
       let thin = spanY >= 4 * spanX
       let touchesTarget = targetRegion?.intersects(box) == true
@@ -491,14 +533,112 @@ final class IOSPhoneScreen {
       if scrollbar { continue }
       let caret = oldKeyboard && newKeyboard && thin && dense
         && spanX <= max(2, width / 240) && spanY >= 4 && spanY <= max(12, height / 12)
-      guard caret, let focusRegion else { return false }
+      guard caret, let focusRegion else { return .unsupportedComponent }
       if reference.requiresTextInput {
-        guard focusRegion.contains(box) else { return false }
-      } else if touchesTarget { return false }
+        guard focusRegion.contains(box) else { return .outsideFocus }
+      } else if touchesTarget { return .intersectsTarget }
       carets += 1
-      guard carets <= 1 else { return false }
+      guard carets <= 1 else { return .caretBudget }
     }
-    return true
+    return nil
+  }
+
+  // Diagnostic side channel: only rejected decisions, never used for permission
+  // or matching. At most one expensive scan can be in flight. No credentials,
+  // OCR, digests, native frame identifiers, target coordinates, or pixels saved.
+  nonisolated private static let diagnosticSlot = DispatchSemaphore(value: 1)
+  nonisolated private static let diagnosticQueue = DispatchQueue(label: "dsh.phone.frame-diagnostics", qos: .utility)
+  nonisolated private static func reportRejection(_ branch: String, at: TimeInterval,
+      oldSize: [Int]?, newSize: [Int]?, oldPixels: Data?, newPixels: Data?) async {
+    let haveSlot = diagnosticSlot.wait(timeout: .now()) == .success
+    let refPixels = haveSlot ? oldPixels : nil
+    let verifyPixels = haveSlot ? newPixels : nil
+    await withCheckedContinuation { (complete: CheckedContinuation<Void, Never>) in
+      diagnosticQueue.async {
+        defer {
+          if haveSlot { diagnosticSlot.signal() }
+          complete.resume()
+        }
+        var row: [String: Any] = ["utcUnixMs": Int64(at * 1000), "branch": branch]
+        if let oldSize { row["referenceSize"] = oldSize }
+        if let newSize { row["verificationSize"] = newSize }
+        if let refPixels, let verifyPixels,
+          let size = oldSize, size == newSize,
+          let stats = differenceStatistics(refPixels, verifyPixels, width: size[0], height: size[1]) {
+          row["changedPixels"] = stats.changed
+          row["changedFraction"] = Double(stats.changed) / Double(size[0] * size[1])
+          row["connectedRegions"] = stats.regions
+          row["grid4x4TopLeftRowMajor"] = stats.grid
+        } else {
+          row["pixelStatistics"] = !haveSlot && branch.hasPrefix("content.") ? "busy" : "notAvailable"
+        }
+        guard var line = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]),
+          let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        line.append(10)
+        let url = cache.appendingPathComponent("dsh-phone-frame-diagnostics.jsonl")
+        var log = (try? Data(contentsOf: url)) ?? Data()
+        if log.count + line.count > 64 * 1024 { log = Data() }
+        log.append(line)
+        try? log.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+      }
+    }
+  }
+
+  // Exact four-neighbour components, compacting labels each row. Memory is
+  // O(width), even for a full-screen animation. Only the coarse grid is saved.
+  nonisolated private static func differenceStatistics(_ old: Data, _ new: Data, width: Int, height: Int)
+      -> (changed: Int, regions: Int, grid: [Int])? {
+    guard width > 0, height > 0, width <= PhoneScreenLimits.pixelCount / height,
+      old.count == width * height * 4, old.count == new.count else { return nil }
+    return old.withUnsafeBytes { (oldRaw: UnsafeRawBufferPointer) in
+      new.withUnsafeBytes { (newRaw: UnsafeRawBufferPointer) in
+        var above = [Int](repeating: 0, count: width)
+        var row = above
+        var parents = [Int](repeating: 0, count: 2 * width + 1)
+        var compact = parents
+        var active = 0, regions = 0, changed = 0
+        var grid = [Int](repeating: 0, count: 16)
+        func root(_ label: Int) -> Int {
+          var r = label
+          while parents[r] != r { r = parents[r] }
+          var n = label
+          while parents[n] != n { let next = parents[n]; parents[n] = r; n = next }
+          return r
+        }
+        for y in 0..<height {
+          var nextLabel = active
+          for n in 0...active { parents[n] = n }
+          let gridRow = (y * 4 / height) * 4
+          for x in 0..<width {
+            let i = (y * width + x) * 4
+            row[x] = 0
+            if oldRaw[i] == newRaw[i], oldRaw[i + 1] == newRaw[i + 1],
+              oldRaw[i + 2] == newRaw[i + 2], oldRaw[i + 3] == newRaw[i + 3] { continue }
+            changed += 1; grid[gridRow + x * 4 / width] += 1
+            let a = above[x], b = x > 0 ? row[x - 1] : 0
+            if a == 0 && b == 0 {
+              nextLabel += 1
+              parents[nextLabel] = nextLabel
+              row[x] = nextLabel
+              regions += 1
+            } else if a != 0 && b != 0 {
+              let ra = root(a), rb = root(b)
+              if ra != rb { parents[rb] = ra; regions -= 1 }
+              row[x] = ra
+            } else { row[x] = a == 0 ? b : a }
+          }
+          for n in 0...nextLabel { compact[n] = 0 }
+          active = 0
+          for x in 0..<width where row[x] != 0 {
+            let r = root(row[x])
+            if compact[r] == 0 { active += 1; compact[r] = active }
+            row[x] = compact[r]
+          }
+          swap(&above, &row)
+        }
+        return (changed: changed, regions: regions, grid: grid)
+      }
+    }
   }
 
   /// Repeated OCR must preserve text and geometry; pixel tolerance cannot hide
