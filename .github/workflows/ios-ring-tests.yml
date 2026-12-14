@@ -1,0 +1,76 @@
+name: iOS ring regression
+on:
+  push:
+    branches: ['fix/ios-ring-20261214']
+    paths: ['.github/workflows/ios-ring-tests.yml']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate actual Swift matcher and its surrounding gates with synthetic frames
+        run: |
+          set -euo pipefail
+          swiftc --version
+          swiftc -frontend -parse app/ios/Runner/{EngineChannel,IOSPhoneCoreActions,IOSPhoneScreen}.swift
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+          s=Path("app/ios/Runner/IOSPhoneScreen.swift").read_text()
+          def section(a,b):
+              start=s.index(a)
+              return s[start:s.index(b,start)]
+          out="import Foundation\n"
+          out+=section('private enum PhoneScreenLimits','enum IOSPhoneScreenError')
+          out+='enum Probe {\n'
+          out+=section('  struct Text:','  typealias Recognizer')
+          out+=section('  private struct MatchReference:', '  private enum PreviewRequest')
+          out+=section('  nonisolated private static func matchRejection(', '  // Diagnostic side channel:')
+          out+=section('  nonisolated private static func stableText(', '  nonisolated static func visionRecognize(')
+          out+=section('  nonisolated static func topLeft(', '  nonisolated private static func quoted(')
+          out+=section('  nonisolated static func sensitiveText(', '  nonisolated private static func joinedText(')
+          out+=section('  nonisolated static func keyboardHint(', '  nonisolated private static func outputSize(')
+          out+='''
+            static func validate(_ a: Data, _ b: Data, _ w: Int, _ h: Int) {
+              func label(_ text: String, _ y: CGFloat) -> Text {
+                Text(text:text,bounds:CGRect(x:0.25,y:y,width:0.32,height:0.013),confidence:0.92)
+              }
+              let card = [label("DSH Go 正在运行",0.92),label("这一轮对话还在继续",0.90)]
+              let normal = card + [label("7",0.46)]
+              func ok(_ frame: Data, _ enabled: Bool = true, _ y: CGFloat = 0.53,
+                      old: [Text]? = nil, new: [Text]? = nil, masked: Bool = false) -> Bool {
+                let ref = MatchReference(width:w,height:h,digest:Data(),pixels:a,texts:old ?? normal,
+                  target:CGPoint(x:0.25,y:y),requiresTextInput:false,checkRing:enabled)
+                return matchRejection(reference:ref,pixels:frame,texts:new ?? normal,masked:masked) == nil
+              }
+              precondition(ok(b))
+              precondition(!ok(b,false))
+              precondition(!ok(b,true,0.08))
+              precondition(!ok(b,masked:true))
+              precondition(!ok(b,old:[],new:[]))
+              precondition(!ok(b,new:card + [label("8",0.46)]))
+              let sensitive = card + [label("Password",0.46)]
+              precondition(!ok(b,old:sensitive,new:sensitive))
+              for (x,y) in [(w/4,h/2),(w/8,h/20),(w-1,h-1)] {
+                var edited = b
+                edited[(y*w+x)*4] = 128
+                precondition(!ok(edited))
+              }
+              print("10 integrated checks passed for width", w)
+            }
+          }
+          '''
+          out+=s[s.index('enum ContinuedRing {'):]
+          workflow=Path('.github/workflows/ios-ring.yml').read_text()
+          sample=dedent(workflow.split("<<'SWIFT'\n")[1].split('\n          SWIFT')[0])
+          assert 'let a = frame(0), b = frame(1.8)' in sample
+          out+=sample.replace('let a = frame(0), b = frame(1.8)','let a = frame(0), b = frame(1.8)\n  Probe.validate(a,b,w,h)')
+          Path('main.swift').write_text(out)
+          PY
+          swiftc -O -swift-version 5 main.swift -o "$RUNNER_TEMP/ring"
+          "$RUNNER_TEMP/ring"
