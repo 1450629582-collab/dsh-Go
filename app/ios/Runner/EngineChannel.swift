@@ -627,6 +627,8 @@ final class EngineChannel: NSObject, FlutterStreamHandler {
     queue.async { [self] in backgroundProtectionStatus = protectionStatus }
     continued.onChange = { [weak self] running in
       guard let self else { return }
+      // Only the native continued-task lifecycle may identify the active card.
+      MainActor.assumeIsolated { IOSPhoneScreen.continuedRun = running ? UUID() : nil }
       // Recording the pause takes a moment, and the process is about to stop.
       if !running, backgroundTask == .invalid, UIApplication.shared.applicationState == .background {
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "dsh.engine.pause") { [weak self] in

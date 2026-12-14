@@ -90,7 +90,10 @@ final class IOSPhoneScreen {
     let bounds: CGRect
   }
 
+  static var continuedRun: UUID?
+
   private struct Observation {
+    let continuedRun: UUID?
     let screen: String
     let binding: Binding
     let at: TimeInterval
@@ -117,6 +120,7 @@ final class IOSPhoneScreen {
     let texts: [Text]
     let target: CGPoint?
     let requiresTextInput: Bool
+    let checkRing: Bool
   }
 
   private enum MatchRejection: String, Sendable {
@@ -177,6 +181,7 @@ final class IOSPhoneScreen {
     invalidate()
     let ticket = operation
     let captured = now()
+    let run = Self.continuedRun
     try check(binding: binding, current: current)
     let value = try await analyze(reply, withText: true, preview: image ? .required : .bestEffort)
     try check(ticket: ticket, binding: binding, current: current)
@@ -190,7 +195,7 @@ final class IOSPhoneScreen {
     let nextSerial = serial + 1
     let screen = "s\(nextSerial)"
     let sensitive = value.maskDots || Self.sensitiveText(value.texts)
-    let observation = Observation(screen: screen, binding: binding, at: captured,
+    let observation = Observation(continuedRun: run, screen: screen, binding: binding, at: captured,
       nativeFrameID: value.nativeFrameID, orientation: value.orientation,
       width: value.width, height: value.height, digest: value.digest,
       pixels: value.pixels, texts: value.texts, elements: elements,
@@ -241,7 +246,7 @@ final class IOSPhoneScreen {
   /// identity. Keyboard/layout/PiP movement can still require a new observation.
   /// Never returns the old native frame as input authority.
   func revalidate(screen: String, binding: Binding, fresh: IOSPhoneCoreReply,
-                  requiresTextInput: Bool, target: CGPoint? = nil,
+                  requiresTextInput: Bool, target: CGPoint? = nil, shortTap: Bool = false,
                   current: () -> Bool) async throws -> FreshFrame {
     var branch = "observation"
     var observationForLog: Observation?
@@ -259,9 +264,12 @@ final class IOSPhoneScreen {
         guard target.x.isFinite, target.y.isFinite,
           target.x >= 0, target.x <= 1, target.y >= 0, target.y <= 1 else { throw IOSPhoneScreenError.invalid }
       }
+      let canCheckRing = shortTap && !requiresTextInput && !observation.sensitive
+        && observation.orientation == 1 && observation.continuedRun != nil
+        && observation.continuedRun == Self.continuedRun
       let reference = MatchReference(width: observation.width, height: observation.height,
         digest: observation.digest, pixels: observation.pixels, texts: observation.texts,
-        target: target, requiresTextInput: requiresTextInput)
+        target: target, requiresTextInput: requiresTextInput, checkRing: canCheckRing)
       let value: Analysis
       do {
         value = try await analyze(fresh, withText: requiresTextInput, reference: reference)
@@ -290,6 +298,10 @@ final class IOSPhoneScreen {
       }
       if let reason = value.matchRejection {
         branch = "content." + reason.rawValue
+        throw IOSPhoneScreenError.changed
+      }
+      if canCheckRing && observation.continuedRun != Self.continuedRun {
+        branch = "continuedRunEnded"
         throw IOSPhoneScreenError.changed
       }
       branch = "bindingBeforeDispatch"
@@ -380,7 +392,7 @@ final class IOSPhoneScreen {
               let frame = reply.metadata.nativeFrameId else { throw IOSPhoneScreenError.invalid }
             var matchRejection: MatchRejection?
             if let reference, image.width == reference.width, image.height == reference.height, !exact {
-              matchRejection = Self.matchRejection(reference: reference, pixels: pixels, texts: texts)
+              matchRejection = Self.matchRejection(reference: reference, pixels: pixels, texts: texts, masked: dots)
             }
             var annotation: Preview?
             if let preview {
@@ -451,7 +463,7 @@ final class IOSPhoneScreen {
   /// Narrow visual heuristic: every changed RGBA pixel counts. A uniform tint,
   /// equal-luminance recolouring, or arbitrary one-percent target change is not
   /// exempt. Only a few thin, localized candidates survive the further gates.
-  nonisolated private static func matchRejection(reference: MatchReference, pixels: Data, texts: [Text]) -> MatchRejection? {
+  nonisolated private static func matchRejection(reference: MatchReference, pixels: Data, texts: [Text], masked: Bool) -> MatchRejection? {
     let width = reference.width, height = reference.height
     let count = width * height
     guard count >= 100_000, count <= PhoneScreenLimits.pixelCount,
@@ -487,6 +499,15 @@ final class IOSPhoneScreen {
       guard item.confidence.isFinite, item.confidence >= 0.2, let box = topLeft(item.bounds) else { return nil }
       return CGRect(x: box.minX * w, y: box.minY * h, width: box.width * w, height: box.height * h)
         .insetBy(dx: -1, dy: -1)
+    }
+    // Never combine this exception with any other tolerance. Text, keyboard,
+    // sensitivity and the full-frame pixel budget have already been checked.
+    if reference.checkRing, !masked, !newKeyboard, !sensitiveText(texts),
+      let target = reference.target, target.y * h > w * 0.32,
+      hasContinuedCard(reference.texts), hasContinuedCard(texts),
+      ContinuedRing.matches(reference.pixels, pixels, width: width, height: height,
+        totalChanges: changedCount, labels: textRegions) {
+      return nil
     }
     var targetRegion: CGRect?
     var focusRegion: CGRect?
@@ -541,6 +562,17 @@ final class IOSPhoneScreen {
       guard carets <= 1 else { return .caretBudget }
     }
     return nil
+  }
+
+  nonisolated private static func hasContinuedCard(_ texts: [Text]) -> Bool {
+    func compact(_ s: String) -> String { s.lowercased().filter { !$0.isWhitespace } }
+    let lines = texts.compactMap { item -> String? in
+      guard item.confidence >= 0.2, let box = topLeft(item.bounds),
+        box.maxY < 0.14, box.minX > 0.12, box.maxX < 0.77 else { return nil }
+      return compact(item.text)
+    }
+    return (lines.contains("dshgo正在运行") && lines.contains("这一轮对话还在继续"))
+      || (lines.contains("dshgoisworking") && lines.contains("thisconversationisstillgoing"))
   }
 
   // Diagnostic side channel: only rejected decisions, never used for permission
@@ -911,5 +943,65 @@ final class IOSPhoneScreen {
       }
     }
     return false
+  }
+}
+
+// Expanded portrait continued-task card. Never mask a rectangle or a status bar.
+// Fit the center from the solid stop glyph. Both frames must contain a pale
+// circular arc and a dark gap. Every changed pixel must belong to that annulus.
+enum ContinuedRing {
+  static func matches(_ before: Data, _ after: Data, width w: Int, height h: Int,
+                      totalChanges: Int, labels: [CGRect]) -> Bool {
+    guard (600...2400).contains(w), h >= 2 * w, h <= 3 * w,
+      before.count == w * h * 4, after.count == before.count,
+      totalChanges >= 4, totalChanges <= w * h / 100 else { return false }
+    return before.withUnsafeBytes { first in
+      after.withUnsafeBytes { second in
+        let a = first.bindMemory(to: UInt8.self), b = second.bindMemory(to: UInt8.self)
+        func offset(_ x: Int, _ y: Int) -> Int { (y * w + x) * 4 }
+        func white(_ x: Int, _ y: Int) -> Bool {
+          let i = offset(x, y)
+          return min(a[i], a[i+1], a[i+2]) > 195
+        }
+        let x0 = w * 837 / 1000, y0 = w * 147 / 1000
+        guard white(x0, y0) else { return false }
+        var left = x0, right = x0, top = y0, bottom = y0
+        while left > x0 - w/20 && white(left-1, y0) { left -= 1 }
+        while right < x0 + w/20 && white(right+1, y0) { right += 1 }
+        while top > y0 - w/20 && white(x0, top-1) { top -= 1 }
+        while bottom < y0 + w/20 && white(x0, bottom+1) { bottom += 1 }
+        let side = right - left + 1
+        guard (w/40...w/20).contains(side), abs(side - (bottom-top+1)) <= w/200 else { return false }
+        let cx = (left + right) / 2, cy = (top + bottom) / 2
+        let outer = w * 65 / 1000, inner = w * 39 / 1000
+        let box = CGRect(x: cx-outer, y: cy-outer, width: 2*outer+1, height: 2*outer+1)
+        guard !labels.contains(where: { $0.intersects(box) }) else { return false }
+        var count = 0, lost = 0, gained = 0
+        var oldArc = 0, newArc = 0
+        for y in (cy-outer)...(cy+outer) {
+          for x in (cx-outer)...(cx+outer) {
+            let dx = x-cx, dy = y-cy
+            let r2 = dx*dx + dy*dy
+            if r2 <= (side/3)*(side/3) && !white(x, y) { return false }
+            let i = offset(x, y)
+            if r2 >= (w/31)*(w/31) && r2 < inner*inner && a[i] > 85 { return false }
+            guard r2 >= inner*inner, r2 <= outer*outer else { continue }
+            if a[i] > 160 { oldArc += 1 }
+            if b[i] > 160 { newArc += 1 }
+            if a[i] == b[i] && a[i+1] == b[i+1] && a[i+2] == b[i+2] && a[i+3] == b[i+3] { continue }
+            guard a[i+3] == b[i+3],
+              max(a[i],a[i+1],a[i+2]) - min(a[i],a[i+1],a[i+2]) <= 22,
+              max(b[i],b[i+1],b[i+2]) - min(b[i],b[i+1],b[i+2]) <= 22 else { return false }
+            count += 1
+            if a[i] > b[i] { lost += 1 }
+            if a[i] < b[i] { gained += 1 }
+          }
+        }
+        let minimum = w * w / 1200
+        return count == totalChanges && lost > 0 && gained > 0
+          && oldArc > minimum && newArc > minimum
+          && oldArc < w*w/160 && newArc < w*w/160
+      }
+    }
   }
 }

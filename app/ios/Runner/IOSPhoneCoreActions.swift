@@ -160,7 +160,9 @@ final class IOSPhoneCoreActions {
       }
       guard let token else { throw IOSPhoneScreenError.stale }
       let checked = try await screen.revalidate(screen: token, binding: binding, fresh: fresh,
-        requiresTextInput: plan.method == .type, target: point, current: live)
+        requiresTextInput: plan.method == .type, target: point,
+        shortTap: (plan.method == .tap || plan.method == .tapXY) && (plan.parameters["long"] as? Bool) != true,
+        current: live)
       latestToken = nil
       try requireBackground(live)
       switch plan.method {
