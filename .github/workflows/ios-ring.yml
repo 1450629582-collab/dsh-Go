@@ -1,0 +1,119 @@
+name: iOS ring validation
+on:
+  push:
+    branches: ['fix/ios-ring-20261214']
+    paths: ['.github/workflows/ios-ring.yml', 'app/ios/Runner/*.swift']
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: macos-26
+    timeout-minutes: 70
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test the production progress ring matcher
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+
+          // Synthetic portrait card in RGBA. All test data is generated locally.
+          func exercise(_ w: Int) {
+            let h = w * 217 / 100
+            let cx = w * 837 / 1000, cy = w * 147 / 1000
+            func frame(_ phase: Double, stop: Bool = true) -> Data {
+              var image = Data(repeating: 0, count: w*h*4)
+              image.withUnsafeMutableBytes { raw in
+                let p = raw.bindMemory(to: UInt8.self)
+                for y in (cy-w/12)...(cy+w/12) {
+                  for x in (cx-w/12)...(cx+w/12) {
+                    let dx = Double(x-cx)/Double(w), dy = Double(y-cy)/Double(w)
+                    let r = hypot(dx,dy)
+                    let arc = r >= 0.046 && r <= 0.058 && cos(atan2(dy,dx)-phase) < 0.62
+                    let glyph = stop && abs(dx) < 0.018 && abs(dy) < 0.018
+                    let q = (y*w+x)*4
+                    p[q] = arc || glyph ? 255 : 0
+                    p[q+1] = p[q]; p[q+2] = p[q]; p[q+3] = 255
+                  }
+                }
+              }
+              return image
+            }
+            func accepted(_ a: Data, _ b: Data, labels: [CGRect] = []) -> Bool {
+              let count = a.withUnsafeBytes { lhs in
+                b.withUnsafeBytes { rhs -> Int in
+                  let l = lhs.bindMemory(to: UInt32.self), r = rhs.bindMemory(to: UInt32.self)
+                  var n = 0
+                  for i in l.indices where l[i] != r[i] { n += 1 }
+                  return n
+                }
+              }
+              return ContinuedRing.matches(a,b,width:w,height:h,totalChanges:count,labels:labels)
+            }
+            let a = frame(0), b = frame(1.8)
+            for angle in [0.04,0.7,1.8,3.14,5.78] { precondition(accepted(a,frame(angle))) }
+            precondition(!accepted(a,b,labels:[CGRect(x:cx,y:cy,width:10,height:20)]))
+            precondition(!accepted(frame(0,stop:false),frame(2,stop:false)))
+            for (x,y) in [(cx,cy),(cx+w/20,cy),(w/4,w/8),(w/2,h/2),(w-1,h-1)] {
+              var bad = b
+              bad[4*(y*w+x)] = 120
+              precondition(!accepted(a,bad))
+            }
+            print("ring validation passed at width",w)
+          }
+          for width in [750, 1080, 1206, 1290] { exercise(width) }
+          SWIFT
+          sed -n '/^enum ContinuedRing {/,$p' app/ios/Runner/IOSPhoneScreen.swift >> "$RUNNER_TEMP/main.swift"
+          xcrun swiftc -O -swift-version 5 "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/verify-ring"
+          "$RUNNER_TEMP/verify-ring"
+      - name: Build unsigned device archive
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test "$(uname -m)" = arm64
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          xcrun --sdk iphoneos --show-sdk-version
+
+          export DSH_IOS_ENGINE_WORK="$RUNNER_TEMP/engine-work"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$RUNNER_TEMP/rustup-init.sh"
+            sh "$RUNNER_TEMP/rustup-init.sh" -y --no-modify-path --default-toolchain none
+          fi
+          (cd tooling/ios/phone-self-runner && rustc --version && cargo --version)
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          for formula in llvm lld; do
+            brew list --versions "$formula" >/dev/null || brew install "$formula"
+          done
+          python3 -m venv "$RUNNER_TEMP/ish-tools"
+          "$RUNNER_TEMP/ish-tools/bin/pip" install --disable-pip-version-check meson==1.7.2 ninja==1.11.1.4
+          export PATH="$RUNNER_TEMP/ish-tools/bin:$(brew --prefix lld)/bin:$(brew --prefix llvm)/bin:$PATH"
+          ld.lld --version
+          bash tooling/ios/prepare-engine.sh
+          bash tooling/ios/build-guest-addon.sh iphoneos app/ios/Engine/build/iphoneos/guest
+          flutter_archive=flutter_macos_arm64_3.47.7-stable.zip
+          curl -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/$flutter_archive" -o "$RUNNER_TEMP/$flutter_archive"
+          printf '%s  %s\n' dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e "$RUNNER_TEMP/$flutter_archive" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/$flutter_archive" -x 'flutter/bin/cache/artifacts/engine/android-*/*' -d "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter config --no-analytics
+          pod --version
+          python3 app/tool/l10n_merge.py --no-gen
+          (cd app && flutter pub get --enforce-lockfile && flutter gen-l10n)
+          bash tooling/ios/check-archive.sh
+          cd "$RUNNER_TEMP"
+          shasum -a 256 DSH-Go-unsigned.ipa | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DSH-Go-ring-unsigned
+          path: |
+            ${{ runner.temp }}/DSH-Go-unsigned.ipa
+            ${{ runner.temp }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
