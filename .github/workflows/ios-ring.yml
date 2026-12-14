@@ -21,6 +21,9 @@ jobs:
           xcodebuild -version
           cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
           import Foundation
+          #if canImport(CoreGraphics)
+          import CoreGraphics
+          #endif
 
           // Synthetic portrait card in RGBA. All test data is generated locally.
           func exercise(_ w: Int) {
@@ -72,6 +75,7 @@ jobs:
           xcrun swiftc -O -swift-version 5 "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/verify-ring"
           "$RUNNER_TEMP/verify-ring"
       - name: Build unsigned device archive
+        if: contains(github.event.head_commit.message, '[archive-ios]')
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -109,6 +113,7 @@ jobs:
           cd "$RUNNER_TEMP"
           shasum -a 256 DSH-Go-unsigned.ipa | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: contains(github.event.head_commit.message, '[archive-ios]')
         with:
           name: DSH-Go-ring-unsigned
           path: |
