@@ -948,13 +948,13 @@ final class IOSPhoneScreen {
 
 // Expanded portrait continued-task card. Never mask a rectangle or a status bar.
 // Fit the center from the solid stop glyph. Both frames must contain a pale
-// circular arc and a dark gap. Every changed pixel must belong to that annulus.
+// moving arc or a top progress dot on a gray track, plus a dark gap. Every changed pixel must belong to that annulus.
 enum ContinuedRing {
   static func matches(_ before: Data, _ after: Data, width w: Int, height h: Int,
                       totalChanges: Int, labels: [CGRect]) -> Bool {
     guard (600...2400).contains(w), h >= 2 * w, h <= 3 * w,
       before.count == w * h * 4, after.count == before.count,
-      totalChanges >= 4, totalChanges <= w * h / 100 else { return false }
+      totalChanges > 0, totalChanges <= w * h / 100 else { return false }
     return before.withUnsafeBytes { first in
       after.withUnsafeBytes { second in
         let a = first.bindMemory(to: UInt8.self), b = second.bindMemory(to: UInt8.self)
@@ -978,6 +978,11 @@ enum ContinuedRing {
         guard !labels.contains(where: { $0.intersects(box) }) else { return false }
         var count = 0, lost = 0, gained = 0
         var oldArc = 0, newArc = 0
+        var oldDot = 0, newDot = 0, oldTrack = 0, newTrack = 0
+        var dotMotionOnly = true
+        // iOS switches to a tiny determinate segment at 12 o'clock.
+        // Its antialiased edge may advance by just one pixel per frame.
+        let bandLo = w * 44 / 1000, bandHi = w * 61 / 1000
         for y in (cy-outer)...(cy+outer) {
           for x in (cx-outer)...(cx+outer) {
             let dx = x-cx, dy = y-cy
@@ -986,21 +991,39 @@ enum ContinuedRing {
             let i = offset(x, y)
             if r2 >= (w/31)*(w/31) && r2 < inner*inner && a[i] > 85 { return false }
             guard r2 >= inner*inner, r2 <= outer*outer else { continue }
+            let inBand = r2 >= bandLo*bandLo && r2 <= bandHi*bandHi
+            let atTop = inBand && dy < 0 && abs(dx) <= w / 64
+            if atTop {
+              if a[i] > 160 { oldDot += 1 }
+              if b[i] > 160 { newDot += 1 }
+            } else if inBand {
+              if a[i] >= 14 && a[i] <= 115 { oldTrack += 1 }
+              if b[i] >= 14 && b[i] <= 115 { newTrack += 1 }
+            }
             if a[i] > 160 { oldArc += 1 }
             if b[i] > 160 { newArc += 1 }
             if a[i] == b[i] && a[i+1] == b[i+1] && a[i+2] == b[i+2] && a[i+3] == b[i+3] { continue }
             guard a[i+3] == b[i+3],
               max(a[i],a[i+1],a[i+2]) - min(a[i],a[i+1],a[i+2]) <= 22,
               max(b[i],b[i+1],b[i+2]) - min(b[i],b[i+1],b[i+2]) <= 22 else { return false }
+            if !atTop { dotMotionOnly = false }
             count += 1
             if a[i] > b[i] { lost += 1 }
             if a[i] < b[i] { gained += 1 }
           }
         }
         let minimum = w * w / 1200
-        return count == totalChanges && lost > 0 && gained > 0
+        guard count == totalChanges else { return false }
+        let rotating = totalChanges >= 4 && lost > 0 && gained > 0
           && oldArc > minimum && newArc > minimum
           && oldArc < w*w/160 && newArc < w*w/160
+        if rotating { return true }
+        // Do not generalize this to sparse pixels elsewhere on screen.
+        func determinate(_ arc: Int, _ dot: Int, _ track: Int) -> Bool {
+          dot >= w*w/24000 && dot <= w*w/2500 && arc == dot && track > minimum
+        }
+        return dotMotionOnly && count <= w*w/2500
+          && determinate(oldArc,oldDot,oldTrack) && determinate(newArc,newDot,newTrack)
       }
     }
   }
