@@ -70,6 +70,41 @@ jobs:
           sample=dedent(workflow.split("<<'SWIFT'\n")[1].split('\n          SWIFT')[0])
           assert 'let a = frame(0), b = frame(1.8)' in sample
           out+=sample.replace('let a = frame(0), b = frame(1.8)','let a = frame(0), b = frame(1.8)\n  Probe.validate(a,b,w,h)')
+          sampleExtra="""  var dot = frame(0)
+            for y in (cy-w/12)...(cy+w/12) {
+              for x in (cx-w/12)...(cx+w/12) {
+                let dx = Double(x-cx)/Double(w), dy = Double(y-cy)/Double(w)
+                let r = hypot(dx,dy)
+                if r < 0.039 || r > 0.065 { continue }
+                let track = r >= 0.046 && r <= 0.058
+                let color: UInt8 = hypot(dx,dy+0.052) < 0.0055 ? 255 : (track ? 48 : 0)
+                for k in 0...2 { dot[4*(y*w+x)+k] = color }
+              }
+            }
+            var step = dot
+            func delta(_ x: Int, _ y: Int) {
+              for k in 0...2 { step[4*(y*w+x)+k] = 171 }
+            }
+            delta(cx+w/180,cy-w*52/1000)
+            precondition(accepted(dot,step))
+            delta(cx-w/180,cy-w*52/1000)
+            delta(cx,cy-w*57/1000)
+            precondition(accepted(dot,step) && accepted(step,dot))
+            Probe.validate(dot,step,w,h)
+            for (x,y) in [(cx,cy),(cx+w/20,cy),(w/2,h/2),(w-1,h-1)] {
+              let saved = step
+              delta(x,y)
+              precondition(!accepted(dot,step))
+              step = saved
+            }
+            var noTrack = dot, noTrackStep = step
+            for i in stride(from:0,to:dot.count,by:4) where dot[i] == 48 {
+              for k in 0...2 { noTrack[i+k] = 0; noTrackStep[i+k] = 0 }
+            }
+            precondition(!accepted(noTrack,noTrackStep))
+            print("determinate ring checks passed",w)
+          """
+          out=out.replace('  print("ring validation passed',sampleExtra+'  print("ring validation passed')
           Path('main.swift').write_text(out)
           PY
           swiftc -O -swift-version 5 main.swift -o "$RUNNER_TEMP/ring"
