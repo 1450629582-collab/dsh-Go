@@ -157,6 +157,10 @@ fn bundle_id(value: &str) -> bool {
         && value.split('.').all(|part| !part.is_empty())
         && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
 }
+fn stream_catalog(features: Option<&[String]>) -> bool {
+    features.is_some_and(|items| items.iter().any(|s| s == "com.apple.coredevice.feature.streamapplist"))
+}
+
 fn application_catalog(apps: impl IntoIterator<Item = (String, String)>) -> Result<Vec<u8>, Failure> {
     let mut output = Vec::new();
     for (index, (name, id)) in apps.into_iter().enumerate() {
@@ -877,9 +881,30 @@ impl Session {
         Ok(client)
     }
     async fn apps(&mut self) -> Result<Payload, Failure> {
+        use futures::StreamExt;
+        // On newer DDIs a legacy listapps call can hang despite both features
+        // being advertised. Choose once, never mix partial results or retry.
+        let streaming = stream_catalog(self.tunnel.handshake.services.get(APPS)
+            .and_then(|service| service.features.as_deref()));
         let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-        let apps = client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?;
-        let bytes = application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?;
+        let bytes = if streaming {
+            let mut stream = std::pin::pin!(client.stream_apps(false, true, false, false, true));
+            let mut rows = Vec::new();
+            while let Some(item) = stream.next().await {
+                let app = item.map_err(|_| SERVICE)?;
+                if rows.len() >= 4096 { return Err(LIMIT); }
+                if app.name.len() <= 512 && app.bundle_identifier.len() <= 255 {
+                    rows.push((app.name, app.bundle_identifier));
+                } else {
+                    // Invalid records still count against the inventory cap.
+                    rows.push((String::new(), String::new()));
+                }
+            }
+            application_catalog(rows)?
+        } else {
+            let apps = client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?;
+            application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?
+        };
         Ok(Payload::read("apps", "application/json", bytes))
     }
     async fn create_keyboard(&mut self, acted: &AtomicBool, frame: &Frame, id: &str) -> Result<(), Failure> {
@@ -993,6 +1018,17 @@ fn png_crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn app_catalog_selects_stream_only_when_advertised() {
+        let legacy = "com.apple.coredevice.feature.listapps".to_owned();
+        let stream = "com.apple.coredevice.feature.streamapplist".to_owned();
+        assert!(!stream_catalog(None));
+        assert!(!stream_catalog(Some(&[])));
+        assert!(!stream_catalog(Some(std::slice::from_ref(&legacy))));
+        assert!(stream_catalog(Some(std::slice::from_ref(&stream))));
+        assert!(stream_catalog(Some(&[legacy, stream])));
+        assert!(!stream_catalog(Some(&["other.streamapplist".into()])));
+    }
     #[test]
     fn app_catalog_keeps_valid_entries_when_inventory_contains_non_targets() {
         let bytes = application_catalog(vec![
