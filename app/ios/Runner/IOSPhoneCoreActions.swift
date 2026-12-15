@@ -9,6 +9,7 @@ final class IOSPhoneCoreActions {
     let ownerID: String
     let binding: IOSPhoneScreen.Binding
     var mayHaveActed = false
+    var launchAcknowledged = false
     var clipboardLease: UUID?
     init(ownerID: String, binding: IOSPhoneScreen.Binding) {
       self.ownerID = ownerID; self.binding = binding
@@ -121,7 +122,15 @@ final class IOSPhoneCoreActions {
         if let identifier = PhoneRunnerAppCatalog.bundleID(for: wanted) { application = identifier }
         else {
           let apps = try await applications(execution, current: live)
-          application = PhoneRunnerAppCatalog.bundleID(for: wanted, apps: apps)
+          let exact = wanted.trimmingCharacters(in: .whitespacesAndNewlines)
+          let matches = Set(apps.compactMap { item -> String? in
+            guard item["name"]?.caseInsensitiveCompare(exact) == .orderedSame else { return nil }
+            return item["id"]
+          })
+          guard matches.count <= 1 else {
+            throw IOSPhoneOperationError(message: "存在多个同名应用，请用 apps 核对包名后再选择。本次没有打开应用。")
+          }
+          application = matches.first
         }
         guard let application else {
           throw IOSPhoneOperationError(message: "未找到这个应用名称，请用 apps 查询准确包名；这一步没有打开应用。")
@@ -138,12 +147,26 @@ final class IOSPhoneCoreActions {
       }
       if plan.method == .open, let application {
         let opened = try await send(["op": "launch", "bundleId": application], execution, current: live)
+        execution.launchAcknowledged = true
         try require(live)
         _ = Self.requestForeground(application)
         guard await consent.waitForTarget(request, current: live) else {
           throw IOSPhoneOperationError(message: "应用启动已派发，但目标界面尚未核实；请核对手机，不要自动重复打开。")
         }
-        let reply = try await capture(execution, current: live)
+        // A busy launch transition can interrupt a screenshot. Only the read
+        // may be repeated, using the same session and an active grant.
+        let reply: IOSPhoneCoreReply
+        do {
+          reply = try await capture(execution, current: live)
+        } catch let failure as IOSPhoneCoreFailure where
+            failure.code == "ERR_PHONE_CORE_SERVICE_UNAVAILABLE" && consent.isGranted {
+          try await Task.sleep(nanoseconds: 400_000_000)
+          guard consent.isGranted, request.expiresAt > Date().timeIntervalSince1970 * 1000,
+            core.currentRunID(ownerID: ownerID) == execution.binding.nativeOwnerID
+            else { throw IOSPhoneScreenError.cancelled }
+          try requireBackground(live)
+          reply = try await capture(execution, current: live)
+        }
         let output = try await observe(reply, execution, image: false, detail: false, current: live)
         lastOpenedApplication = application
         return IOSPhoneOutcome(text: "启动请求已派发（pid=\(opened.metadata.pid ?? 0)，前台 App 未核实）。\n" + output.text,
@@ -206,6 +229,10 @@ final class IOSPhoneCoreActions {
       } else if let failure = error as? IOSPhoneScreenError { message = failure.code }
       else if let failure = error as? IOSPhoneClipboardError { message = failure.rawValue }
       else { message = (error as? IOSPhoneOperationError)?.message ?? "手机动作未完成。" }
+      if execution.launchAcknowledged {
+        return .failure("系统已接受启动请求，后续前台或读屏检查未完成（" + message
+          + "）。请先核对屏幕，不要重复打开，不要自动点按。")
+      }
       return .failure(message + (execution.mayHaveActed
         ? "\n本次已有准备或动作可能产生效果，结果不明；请核对屏幕，不要自动重试或切换后端。"
         : "\n没有派发这个输入；请重新观察并由用户确认，不要自动重试。")
