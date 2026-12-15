@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 base64 = "0.22"
+futures = "0.3"
 idevice = { path = ".upstream/idevice", default-features = false, features = ["ring", "tcp", "remote_pairing", "tunnel_tcp_stack", "xctest", "core_device", "display_stream", "mobile_image_mounter", "cryptexd", "springboardservices"] }
 libc = "0.2"
 plist = "1.8"
